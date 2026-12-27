@@ -21,6 +21,7 @@ DOCS_DIR = r"c:\Users\Alpha\OneDrive\Documentos"
 BUILDS_ARCHIVE_DIR = os.path.join(DOCS_DIR, "builds")
 DUB_DIR = r"D:\Desktop\Dub"
 APP_SCRIPT = os.path.join(PROJ_DIR, "dubprep_app.py")
+UI_SCRIPT = os.path.join(PROJ_DIR, "dubprep_ui.py")
 STATE_FILE = os.path.join(PROJ_DIR, "version_state.json")
 PATCHES_SRC = os.path.join(DUB_DIR, "patches_capitalismo_e_liberdade.json")
 OCR_DICT_SRC = os.path.join(DUB_DIR, "dicionario_ocr_ptbr.json")
@@ -89,8 +90,7 @@ def archive_previous_build(prev_state: dict):
         return
     os.makedirs(BUILDS_ARCHIVE_DIR, exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    safe_code = prev_state.get("codename", "Anterior").replace(" ", "_")
-    zip_name = f"DubPrep_{prev_state['version']}_Comp{prev_state['build']}_{safe_code}_{ts}.zip"
+    zip_name = f"DubPrep_{prev_state['version']}_Comp{prev_state['build']}_{ts}.zip"
     zip_path = os.path.join(BUILDS_ARCHIVE_DIR, zip_name)
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.write(FINAL_EXE, arcname="DubPrep.exe")
@@ -119,15 +119,15 @@ def main():
 
     today = date.today().isoformat()
     new_build = int(prev["build"]) + 1
-    if prev.get("last_version_bump_date") != today:
+    # Mantém a versão fixa (1.0.0) até ser solicitado '--bump' explicitamente
+    if "--bump" in sys.argv[1:] and prev.get("last_version_bump_date") != today:
         new_version = bump_version(prev["version"], level)
         bump_date = today
     else:
         new_version = prev["version"]
-        bump_date = prev["last_version_bump_date"]
+        bump_date = prev.get("last_version_bump_date", today)
 
-    new_codename = get_codename(new_build)
-    sync_app_constants(new_version, new_build, new_codename)
+    sync_app_constants(new_version, new_build, "")
 
     cmd = [
         sys.executable, "-m", "PyInstaller",
@@ -141,9 +141,9 @@ def main():
         cmd.extend(["--add-data", f"{PATCHES_SRC};."])
     if os.path.exists(OCR_DICT_SRC):
         cmd.extend(["--add-data", f"{OCR_DICT_SRC};."])
-    cmd.append(APP_SCRIPT)
+    cmd.append(UI_SCRIPT)
 
-    print(f"Compilando DubPrep ({new_version} | Comp. {new_build}) — Codinome: {new_codename} ...")
+    print(f"Compilando DubPrep ({new_version} | Comp. {new_build}) ...")
     subprocess.run(cmd, cwd=PROJ_DIR, check=True)
 
     os.makedirs(DUB_DIR, exist_ok=True)
@@ -152,7 +152,6 @@ def main():
     new_state = {
         "version": new_version,
         "build": new_build,
-        "codename": new_codename,
         "last_version_bump_date": bump_date,
     }
     with open(STATE_FILE, "w", encoding="utf-8") as f:
@@ -162,14 +161,13 @@ def main():
         "app": "DubPrep",
         "version": new_version,
         "build": new_build,
-        "codename": new_codename,
         "exe_path": FINAL_EXE,
         "updated_at": datetime.now().isoformat(timespec="seconds"),
     }
     with open(os.path.join(DUB_DIR, "update_manifest.json"), "w", encoding="utf-8") as f:
         json.dump(manifest, f, ensure_ascii=False, indent=2)
 
-    print(f"\nOK! Executável ({new_version} | Comp. {new_build}) [{new_codename}] salvo em: {FINAL_EXE}")
+    print(f"\nOK! Executável ({new_version} | Comp. {new_build}) salvo em: {FINAL_EXE}")
 
 
 if __name__ == "__main__":

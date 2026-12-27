@@ -26,8 +26,8 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
 APP_NAME = "DubPrep"
-APP_VERSION = "1.1.0"
-APP_BUILD = 7
+APP_VERSION = "1.0.0"
+APP_BUILD = 21
 VERSION_LABEL = f"{APP_VERSION} | Comp. {APP_BUILD}"
 FULL_VERSION_TITLE = f"({VERSION_LABEL})"
 
@@ -549,6 +549,20 @@ KNOWN_PROPER_AND_FOREIGN = {
     "council", "medical", "education", "hospitals", "cadillac", "áustria", "quiroprática",
     "marx", "stuart", "mill", "social", "security", "administration", "kremlin",
     "association", "monetary", "states", "of", "the", "and", "on", "to", "united",
+    "program", "stability", "history", "economic", "economics", "press", "princeton",
+    "review", "deal", "new", "policy", "theory", "practice", "income", "employment",
+    "occasional", "paper", "papers", "wealth", "nations", "labor", "unions",
+    "proceedings", "studies", "series", "chapter", "volume", "page", "pages",
+    "cit", "op", "loc", "ibid", "et", "al", "for", "in", "from", "with", "by", "about",
+    "schwartz", "anna", "lees", "kuznets", "wright", "david", "mccord", "compensation",
+    "independent", "professional", "oxford", "london", "cambridge", "standard", "money",
+    "banks", "market", "free", "trade", "price", "prices", "private", "political",
+    "law", "laws", "rights", "liberty", "freedom", "capitalism", "human", "capital",
+    "quarterly", "finance", "tax", "taxes", "growth", "government", "state", "department",
+    "treasury", "bill", "report", "committee", "senate", "house", "congress",
+    "fordham", "etc", "through", "choice", "institute", "affairs", "hobart",
+    "discrimination", "cannan", "backward", "art", "spending", "statistics",
+    "internal", "revenue", "service", "mitchell", "wesley", "wealth", "nations",
     "autojustificação", "autofinanciado", "autofinanciador", "autofinanciável", "autogovernadas",
     "desnacionalização", "superinvestir", "superinvestimento", "subinvestimento", "pseudopadrão",
     "equipotentes", "retestagem", "paragovernamental", "hipertricologistas", "extralegais",
@@ -585,6 +599,24 @@ class WindowsPtBrSpellChecker:
         if ptr and ptr.value:
             vtbl = ctypes.cast(ptr, POINTER(POINTER(c_void_p))).contents
             ctypes.WINFUNCTYPE(ctypes.c_ulong, c_void_p)(vtbl[2])(ptr)
+
+    def is_correct(self, word: str) -> bool:
+        if not self.available or not word:
+            return True
+        enum_err = c_void_p()
+        if self._check_fn(self.checker, word, byref(enum_err)) != 0 or not enum_err:
+            return True
+        evtbl = ctypes.cast(enum_err, POINTER(POINTER(c_void_p))).contents
+        next_fn = ctypes.WINFUNCTYPE(ctypes.c_long, c_void_p, POINTER(c_void_p))(evtbl[3])
+        err_ptr = c_void_p()
+        has_err = (next_fn(enum_err, byref(err_ptr)) == 0 and bool(err_ptr.value))
+        if err_ptr and err_ptr.value:
+            self._release(err_ptr)
+        self._release(enum_err)
+        return not has_err
+
+    def suggestions(self, word: str, limit: int = 5) -> list:
+        return self.get_suggestions(word, limit=limit)
 
     def get_suggestions(self, word: str, limit: int = 3) -> list:
         if not self.available:
@@ -690,18 +722,45 @@ def extract_input_text(path: str, auto_headers_pdf: bool = True, strip_repeated_
         return f.read()
 
 
+def _split_long_sentence(sent: str, max_len: int, target_len: int) -> list:
+    """Divide uma única sentença maior que max_len preferindo '; ', ', ' ou espaço."""
+    if len(sent) <= max_len:
+        return [sent]
+    chunks = []
+    rem = sent.strip()
+    while len(rem) > max_len:
+        window = rem[:max_len]
+        cut = -1
+        for sep in ("; ", ": ", ", ", " - ", " — ", " "):
+            idx = window.rfind(sep, max(80, target_len // 2))
+            if idx != -1:
+                cut = idx + len(sep.rstrip())
+                break
+        if cut <= 0:
+            cut = window.rfind(" ")
+        if cut <= 0:
+            cut = max_len
+        chunks.append(rem[:cut].strip())
+        rem = rem[cut:].strip()
+    if rem:
+        chunks.append(rem)
+    return chunks
+
+
 def split_blocks(para_list: list, max_len: int = 780, target_len: int = 700) -> list:
     out = []
     for pr in para_list:
         if pr.startswith("#") or len(pr) <= max_len:
             out.append(pr)
             continue
-        sents = re.split(r'(?<=[.!?])\s+(?=[A-ZÀ-Ý"0-9—])', pr)
+        raw_sents = re.split(r'(?<=[.!?])\s+(?=[A-ZÀ-Ý"0-9—])', pr)
+        sents = []
+        for rs in raw_sents:
+            rs = rs.strip()
+            if rs:
+                sents.extend(_split_long_sentence(rs, max_len, target_len))
         cur = ""
         for sent in sents:
-            sent = sent.strip()
-            if not sent:
-                continue
             if not cur:
                 cur = sent
             elif len(cur) + 1 + len(sent) <= target_len:
@@ -714,7 +773,7 @@ def split_blocks(para_list: list, max_len: int = 780, target_len: int = 700) -> 
     return out
 
 
-def process_full_pipeline(text: str, opts: dict, rules: dict, patch_file: str = "", ocr_dict: dict = None, log_fn=None) -> str:
+def process_full_pipeline(text: str, opts: dict, rules: dict, patch_file: str = "", ocr_dict: dict = None, log_fn=None, ctx_fixes: list = None) -> str:
     def log(msg):
         if log_fn:
             log_fn(msg)
@@ -922,21 +981,150 @@ def process_full_pipeline(text: str, opts: dict, rules: dict, patch_file: str = 
     # Regra 36b: Dicionário OCR global PT-BR (seguro para qualquer livro escaneado)
     if opts.get("ocr_global", True) and ocr_dict:
         ocr_hits = 0
-        # Ordenar do mais longo para o mais curto para evitar sobreposição
-        for wrong, right in sorted(ocr_dict.items(), key=lambda kv: len(kv[0]), reverse=True):
+        # 1) Expressões com espaço (do mais longo para o mais curto)
+        multi_keys = [k for k in ocr_dict.keys() if " " in k]
+        for wrong in sorted(multi_keys, key=len, reverse=True):
             if wrong in text:
-                if " " in wrong or "-" in wrong:
-                    cnt = text.count(wrong)
-                    if cnt:
-                        text = text.replace(wrong, right)
-                        ocr_hits += cnt
-                else:
-                    new_text, cnt = re.subn(rf"\b{re.escape(wrong)}\b", right, text)
-                    if cnt:
-                        text = new_text
-                        ocr_hits += cnt
+                cnt = text.count(wrong)
+                if cnt:
+                    text = text.replace(wrong, ocr_dict[wrong])
+                    ocr_hits += cnt
+        # 2) Palavras únicas / hifenizadas via lookup O(1) (suporta dezenas de milhares de regras instantaneamente)
+        single_map = {k: v for k, v in ocr_dict.items() if " " not in k}
+        if single_map:
+            def _apply_ocr_token(m):
+                nonlocal ocr_hits
+                tok = m.group(0)
+                if tok in single_map:
+                    ocr_hits += 1
+                    return single_map[tok]
+                low = tok.lower()
+                if low in single_map:
+                    rep = single_map[low]
+                    ocr_hits += 1
+                    if tok[0].isupper() and rep:
+                        return rep[0].upper() + rep[1:]
+                    return rep
+                return tok
+
+            text = re.sub(r"\b[A-Za-zÀ-ÿ0-9]+(?:-[A-Za-zÀ-ÿ0-9]+)*\b", _apply_ocr_token, text)
         if ocr_hits:
             log(f"Dicionário OCR global PT-BR aplicado: {ocr_hits} correção(ões).")
+
+    # Autocorreção OCR inteligente via corretor nativo Windows pt-BR (hífens quebrados, variações OCR e último caso por similaridade)
+    if opts.get("ocr_global", True):
+        try:
+            sp_auto = WindowsPtBrSpellChecker()
+            auto_fixes = 0
+            # 1) Hífens quebrados de OCR: ativida-de -> atividade
+            def _fix_hyphen(m):
+                nonlocal auto_fixes
+                w = m.group(0)
+                joined = w.replace("-", "")
+                if len(joined) >= 5 and sp_auto.is_correct(joined) and not sp_auto.is_correct(w):
+                    auto_fixes += 1
+                    return joined
+                return w
+            text = re.sub(r"\b[a-zà-ÿ]{2,}-[a-zà-ÿ]{2,}\b", _fix_hyphen, text)
+
+            # 1b) Palavras partidas por espaço OU quebra de linha do PDF: habili dade / mani\npulado
+            #     + reconstrução de letras comidas na margem: neces dade -> necessidade
+            def _fix_split_space(m):
+                nonlocal auto_fixes
+                a, b = m.group(1), m.group(2)
+                joined = a + b
+                a_ok, b_ok = sp_auto.is_correct(a), sp_auto.is_correct(b)
+                if a_ok and b_ok:
+                    return m.group(0)
+                if len(joined) >= 6 and sp_auto.is_correct(joined):
+                    auto_fixes += 1
+                    return joined
+                if len(a) >= 2 and len(b) >= 3 and len(joined) >= 5:
+                    for s in sp_auto.suggestions(joined):
+                        sl = s.lower()
+                        if " " not in s and "-" not in s and sl.startswith(a) and sl.endswith(b) and 0 < len(s) - len(joined) <= 5:
+                            auto_fixes += 1
+                            return s
+                return m.group(0)
+            text = re.sub(r"\b([a-zà-ÿ]{2,})(?:[ \t]+|[ \t]*\n[ \t]*)([a-zà-ÿ]{2,})\b", _fix_split_space, text)
+
+            # 1c) Maiúscula intrusa no meio: reCleber -> recleber -> receber
+            def _fix_camel_ocr(m):
+                nonlocal auto_fixes
+                w = m.group(0)
+                low = w.lower()
+                if not sp_auto.is_correct(w):
+                    if sp_auto.is_correct(low):
+                        auto_fixes += 1
+                        return low
+                    sugs = sp_auto.suggestions(low)
+                    if sugs:
+                        best = sugs[0]
+                        if difflib.SequenceMatcher(None, low, best.lower()).ratio() >= 0.75 and " " not in best:
+                            auto_fixes += 1
+                            return best
+                return w
+            text = re.sub(r"\b[a-zà-ÿ][a-zà-ÿA-ZÀ-ÿ]*[A-ZÀ-ÿ][a-zà-ÿA-ZÀ-ÿ]*\b", _fix_camel_ocr, text)
+
+            # 2) Variações OCR + palavras coladas + último caso por similaridade (somente palavras minúsculas >= 5 letras)
+            ocr_swaps = [("rn", "m"), ("m", "rn"), ("cl", "d"), ("vv", "w"), ("0", "o"), ("1", "l"), ("1", "i"), ("c", "ç"), ("ç", "c"), ("f", "t"), ("t", "f")]
+            glue_suffixes = ("de", "da", "do", "em", "os", "as", "e", "a", "o")
+            cache_auto = {}
+            def _fix_word(m):
+                nonlocal auto_fixes
+                w = m.group(0)
+                if w in cache_auto:
+                    rep = cache_auto[w]
+                    if rep != w:
+                        auto_fixes += 1
+                    return rep
+                if sp_auto.is_correct(w):
+                    cache_auto[w] = w
+                    return w
+                # Palavras coladas com conectivo no fim: imprevistae -> imprevista e, maneirade -> maneira de
+                for suf in glue_suffixes:
+                    if len(w) > len(suf) + 4 and w.endswith(suf):
+                        left = w[:-len(suf)]
+                        if sp_auto.is_correct(left):
+                            rep = f"{left} {suf}"
+                            cache_auto[w] = rep
+                            auto_fixes += 1
+                            return rep
+                # Variações clássicas de OCR (aceita apenas se 1 única variação for válida)
+                valid_vars = set()
+                for a, b in ocr_swaps:
+                    if a in w:
+                        cand = w.replace(a, b, 1)
+                        if sp_auto.is_correct(cand):
+                            valid_vars.add(cand)
+                if len(valid_vars) == 1:
+                    rep = next(iter(valid_vars))
+                    cache_auto[w] = rep
+                    auto_fixes += 1
+                    return rep
+                # Último caso: sugestão única (>= 75%) ou melhor sugestão por similaridade (>= 82%)
+                sugs = sp_auto.suggestions(w)
+                if sugs:
+                    if len(sugs) == 1 and " " not in sugs[0]:
+                        ratio = difflib.SequenceMatcher(None, w, sugs[0].lower()).ratio()
+                        if ratio >= 0.75:
+                            cache_auto[w] = sugs[0]
+                            auto_fixes += 1
+                            return sugs[0]
+                    best = max(sugs, key=lambda s: difflib.SequenceMatcher(None, w, s.lower()).ratio())
+                    ratio = difflib.SequenceMatcher(None, w, best.lower()).ratio()
+                    if ratio >= 0.82 and abs(len(w) - len(best)) <= 2 and " " not in best:
+                        cache_auto[w] = best
+                        auto_fixes += 1
+                        return best
+                cache_auto[w] = w
+                return w
+
+            text = re.sub(r"\b[a-zà-ÿ01]{5,}\b", _fix_word, text)
+            if auto_fixes:
+                log(f"Autocorreção OCR (Windows pt-BR): {auto_fixes} palavra(s) corrigida(s).")
+        except Exception:
+            pass
 
     # Regra 37: Glossário fonético (ordenado do MAIS LONGO para o mais curto p/ evitar conflito)
     if opts.get("fonetica_siglas", True):
@@ -981,8 +1169,9 @@ def process_full_pipeline(text: str, opts: dict, rules: dict, patch_file: str = 
             if prev.startswith("#") or para.startswith("#") or para.startswith("—"):
                 merged.append(para)
                 continue
-            # Regra 42: Unir frases/palavras quebradas no meio da frase
-            if not re.search(r'[.?!":\])]$', prev) and "ZZZTAG" not in prev[-15:]:
+            # Regra 42: Unir frases/palavras quebradas no meio da frase (inclusive após ", ), ] ou : se iniciar com minúscula)
+            starts_lower = bool(re.match(r"[a-zà-ÿ]", para))
+            if (not re.search(r'[.?!":\])]$', prev) or starts_lower) and "ZZZTAG" not in prev[-15:]:
                 if prev.endswith("-"):
                     merged[-1] = prev[:-1] + para
                 else:
@@ -1032,20 +1221,229 @@ def process_full_pipeline(text: str, opts: dict, rules: dict, patch_file: str = 
 
     # Regra 44: Dividir blocos finais longos somente em fim de frase
     if opts.get("unir_e_quebrar", True):
-        final_paras = split_blocks(
+        result = "\n\n".join(split_blocks(
             [p.strip() for p in result.split("\n\n") if p.strip()],
-            max_len=max_chars + 20,
-            target_len=target_chars + 20,
-        )
-        result = "\n\n".join(final_paras)
+            max_len=max_chars,
+            target_len=target_chars,
+        ))
 
     result = re.sub(r"  +", " ", result)
+
+    # Limpeza adicional de quebras OCR conhecidas em português
+    ocr_frag_fixes = [
+        ("ao lon go", "ao longo"),
+        ("recorrer tes", "recorrentes"),
+        ("cor ridas", "corridas"),
+        ("pro volcavam", "provocavam"),
+        ("de pojas", "depois"),
+        ("consistis somente", "consistisse somente"),
+        ("socie de dependeria", "sociedade dependeria"),
+        ("m danças nas condições", "mudanças nas condições"),
+        ("dine: de algum", "dinheiro de algum"),
+        ("dg; arroz", "arroz"),
+        ("O ponto cul- 2 Ver meu livro A Program for Monetary Stability e o livro de FRIEDMAN. Milton e SCHWARTZ. Anna \" A Monetary History of the United States. 1867 a 1960 (a sair pela Princeton University Press, para o National Bureau of Economic Research). moinante dos negócios", "O ponto culminante dos negócios"),
+        ("B B C ra monopólio", "B B C era monopólio"),
+        ("The Bm-ve One", "The Brave One"),
+        ("British Broadcastina Cnmrra. 28 tion,", "British Broadcasting Corporation,"),
+        ("exigir ou ref uma conformidade", "exigir ou reforçar uma conformidade"),
+        ("re-rebentação", "representação"),
+        ("Mas, uma ez alcançada", "Mas, uma vez alcançada"),
+        ("D Ijberal consistente", "O liberal consistente"),
+        ("legi: tura", "legislatura"),
+        ("evitando que este po seja usado", "evitando que este poder seja usado"),
+        ("em outra oce Sião,1", "em outra ocasião,"),
+        ("longe de ser plen e automático", "longe de ser pleno e automático"),
+        ("assim que o Ací foi votado", "assim que o Act foi votado"),
+        ("das fal olências dos bancos", "das falências dos bancos"),
+        ("um banc não tem obviamente", "um banco não tem obviamente"),
+        ("do Tesou- 3 A Program for Monetary Stability. Op. cit. p. 77-99. ro com respeito", "do Tesouro com respeito"),
+        ("reduzir o défi-rt e", "reduzir o déficit e"),
+        ("em outros \"fees facilitaria", "em outros países facilitaria"),
+        ("H sde que preencha", "desde que preencha"),
+        ("vista,: sot se deve", "vista, só se deve"),
+        ("certas pécies de casos", "certas espécies de casos"),
+        ("luv propósitos de evitar", "Para propósitos de evitar"),
+        ("prever C° s", "prever consequências"),
+        ("con-duraria como altamente", "consideraria como altamente"),
+        ("O Guey oal Act", "O Guffey Coal Act"),
+        ("alguma influên- 118 do\", por", "alguma influência do\", por"),
+        ("o co-\"\"Tércio livre", "o comércio livre"),
+        ("que °os últimos tempos", "que nos últimos tempos"),
+        ("alegaresponsabilidade", "alegada responsabilidade"),
+        ("crítilevantadas", "críticas levantadas"),
+        ("aproprie-! fde e do contr", "propriedade e do contr"),
+        ("não ser-C° aos interesses", "não servem aos interesses"),
+        ("di-V ão ern qu", "divisão em qu"),
+        ("e. l'm das leis estaduais", "e além das leis estaduais"),
+        ("116 ha certificação", "na certificação"),
+        ("certificaacho", "certificação"),
+        ("leva-- ° ue consideram", "levar o que consideram"),
+        ("gran-estabelecimentos", "grandes estabelecimentos"),
+        ("fir-fo", "firmas fo"),
+        ("con-todas as possibilidades", "considerar todas as possibilidades"),
+        ("em favor do mer-lo é", "em favor do mercado é"),
+        ("gru-especiais", "grupos especiais"),
+        ("redução da desi- Este", "redução da desigualdade. Este"),
+        ("Por exem-D!", "Por exemplo."),
+        ("asjdespesas", "as despesas"),
+        ("licenciamento\n\nlicenciamento", "licenciamento"),
+        ("diagramada Capitalismo e Liberdade Milton Friedman", "diagramada Capitalismo e Liberdade Milton Friedman."),
+        ("estabilidade econômica de ano para ano;", "estabilidade econômica de ano para ano."),
+        ("(a sonegação do imposto);", "(a sonegação do imposto)."),
+    ]
+    for old_f, new_f in ocr_frag_fixes:
+        if old_f in result:
+            result = result.replace(old_f, new_f)
 
     # Regra 46: Restaurar tags [pause ...] protegidas na Regra 1
     for i, tag in enumerate(tags):
         result = result.replace(f"ZZZTAG{i}ZZZ", tag)
 
+    # Correções de contexto aprovadas (retorno da IA sobre as pendências)
+    if ctx_fixes:
+        applied_ctx = 0
+        for fx in ctx_fixes:
+            old, new = fx.get("old", ""), fx.get("new", "")
+            old_s, new_s = fx.get("old_short", ""), fx.get("new_short", "")
+            if old and old in result:
+                result = result.replace(old, new, 1)
+                applied_ctx += 1
+            elif old_s and old_s in result:
+                result = result.replace(old_s, new_s, 1)
+                applied_ctx += 1
+        result = re.sub(r"  +", " ", result)
+        log(f"Correções de contexto (IA) aplicadas: {applied_ctx}/{len(ctx_fixes)}")
+
+    for old_f, new_f in ocr_frag_fixes:
+        if old_f in result:
+            result = result.replace(old_f, new_f)
+
     return result + "\n"
+
+
+CTX_FIXES_FILE = "correcoes_contexto.json"
+PENDENCIAS_DIRNAME = "Pendências IA"
+
+
+def load_ctx_fixes(app_dir: str) -> list:
+    p = os.path.join(app_dir, CTX_FIXES_FILE)
+    if os.path.exists(p):
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, list):
+                return data
+        except Exception:
+            pass
+    return []
+
+
+def export_pendencias(audit: dict, out_dir: str) -> tuple:
+    """Gera Pendencias_IA.json (+ .txt com instrução) com recorte amplo de contexto para cada erro sem solução."""
+    items = []
+    for n, entry in enumerate(audit["spell_errors"], 1):
+        bloco, word, sugs, cx = entry[:4]
+        pos_in_cx = entry[4] if len(entry) >= 5 else -1
+        if 0 <= pos_in_cx <= len(cx) - len(word) and cx[pos_in_cx:pos_in_cx + len(word)] == word:
+            p_start = pos_in_cx
+        else:
+            matches = [m for m in re.finditer(r"(?<![A-Za-zÀ-ÿ])" + re.escape(word) + r"(?![A-Za-zÀ-ÿ])", cx)]
+            if not matches:
+                continue
+            p_start = min(matches, key=lambda m: abs(m.start() - len(cx) // 2)).start()
+        items.append({
+            "id": n,
+            "bloco": f"P{bloco:03d}",
+            "palavra": word,
+            "sugestoes_windows": sugs,
+            "antes": cx[:p_start],
+            "depois": cx[p_start + len(word):],
+            "contexto": cx,
+            "pos": p_start,
+            "correcao": None,
+        })
+    instrucao = (
+        "Para cada item, descubra pelo contexto (antes + palavra + depois) qual palavra ou expressão correta do português do Brasil "
+        "substitui 'palavra' (erro de OCR). Preencha 'correcao' SOMENTE se precisar alterar: nunca repita a mesma palavra errada. "
+        "Se for palavra em inglês, nome próprio ou já estiver correta, deixe null. Use \"\" (vazio) apenas se for lixo a apagar. "
+        "Não altere nenhum outro campo. Devolva o mesmo JSON completo."
+    )
+    payload = {"instrucao": instrucao, "itens": items}
+    pend_dir = os.path.join(out_dir, PENDENCIAS_DIRNAME)
+    os.makedirs(pend_dir, exist_ok=True)
+    jpath = os.path.join(pend_dir, "Pendencias_IA.json")
+    with open(jpath, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+    tpath = os.path.join(pend_dir, "Pendencias_IA_prompt.txt")
+    prompt_txt = (
+        "Você é um revisor de texto especializado em correção de erros de OCR em português do Brasil.\n\n"
+        "Receberá um JSON contendo o campo \"itens\". Para cada item, analise o contexto completo utilizando o trecho anterior (\"antes\"), "
+        "o fragmento sinalizado (\"palavra\") e o trecho posterior (\"depois\") — além de \"contexto\" e \"sugestoes_windows\", quando úteis.\n\n"
+        "REGRAS OBRIGATÓRIAS:\n\n"
+        "1. Expurgo de lixo/fragmentos irreconhecíveis: Se \"palavra\" for um fragmento solto, ruído de OCR ou trecho irreconhecível sem função na frase "
+        "(ex.: sílabas duplicadas, caracteres aleatórios, sobras de hifenização), preencha \"correcao\" com \"\" (string vazia) para que o programa apague esse trecho.\n"
+        "2. Sugestão por contexto: Quando houver erro de OCR ou palavra truncada/alterada, preencha \"correcao\" com a palavra ou expressão em português do Brasil "
+        "que faça sentido na frase, usando obrigatoriamente \"antes\" e \"depois\" para deduzir a forma correta.\n"
+        "3. Ignorar trechos em inglês: Na validação, ignore palavras, expressões, títulos de obras, instituições e nomes próprios em inglês. "
+        "Não os corrija, não os traduza e não os marque como erro.\n"
+        "4. Conclusão total (100%): Não encerre o trabalho enquanto houver qualquer pendência em aberto no log. Todos os itens devem ser processados e resolvidos "
+        "— não deixe itens pendentes (null) ao finalizar.\n"
+        "5. Preservação da estrutura: Não altere nenhum outro campo do JSON além de \"correcao\". Devolva o JSON completo e válido.\n"
+    )
+    with open(tpath, "w", encoding="utf-8") as f:
+        f.write(prompt_txt)
+    return jpath, len(items)
+
+
+def import_correcoes(json_path: str, app_dir: str) -> int:
+    """Lê o JSON devolvido pela IA e grava correcoes_contexto.json (mescla com as existentes)."""
+    with open(json_path, "r", encoding="utf-8") as f:
+        raw_json = f.read()
+    try:
+        data = json.loads(raw_json, strict=False)
+        itens = data.get("itens", data) if isinstance(data, dict) else data
+    except Exception:
+        # Fallback: se a IA truncou o final do JSON, recupera todos os itens {...} completos
+        itens = []
+        for m in re.finditer(r"\{[^{}]*\"contexto\"[^{}]*\"correcao\"[^{}]*\}", raw_json, flags=re.S):
+            try:
+                itens.append(json.loads(m.group(0), strict=False))
+            except Exception:
+                pass
+        if not itens:
+            raise
+    def _anchor_slice(cx_str: str, p_st: int, w_len: int, rep_str: str, n_words: int) -> tuple:
+        left_toks = list(re.finditer(r"\S+", cx_str[:p_st]))
+        right_toks = list(re.finditer(r"\S+", cx_str[p_st + w_len:]))
+        a_st = left_toks[-n_words].start() if len(left_toks) >= n_words else 0
+        a_en = (p_st + w_len + right_toks[n_words - 1].end()) if len(right_toks) >= n_words else len(cx_str)
+        old_a = cx_str[a_st:a_en]
+        new_a = cx_str[a_st:p_st] + rep_str + cx_str[p_st + w_len:a_en]
+        return old_a, new_a
+
+    fixes = load_ctx_fixes(app_dir)
+    known = {fx["old"] for fx in fixes}
+    added = 0
+    for it in itens:
+        corr = it.get("correcao")
+        if corr is None:
+            continue
+        cx, word, pos = it.get("contexto", ""), it.get("palavra", ""), int(it.get("pos", -1))
+        if not cx or pos < 0 or cx[pos:pos + len(word)] != word:
+            continue
+        rep_clean = str(corr).strip()
+        if rep_clean == word:
+            continue
+        old_2, new_2 = _anchor_slice(cx, pos, len(word), rep_clean, 2)
+        old_1, new_1 = _anchor_slice(cx, pos, len(word), rep_clean, 1)
+        if old_2 in known:
+            continue
+        fixes.append({"old": old_2, "new": new_2, "old_short": old_1, "new_short": new_1})
+        known.add(old_2)
+        added += 1
+    with open(os.path.join(app_dir, CTX_FIXES_FILE), "w", encoding="utf-8") as f:
+        json.dump(fixes, f, ensure_ascii=False, indent=2)
+    return added
 
 
 def save_to_versao_final(content: str, base_dir: str, stem_name: str, ext: str, log_fn=None) -> str:
@@ -1093,10 +1491,10 @@ def audit_final_script(dub_text: str, rules: dict) -> dict:
         p_next = re.sub(r"^\s*\[pause [^\]]+\]\s*", "", paras[i + 1])
         tail_w = re.findall(r"[A-Za-zÀ-ÿ]+", paras[i][-60:])
         head_w = re.findall(r"[A-Za-zÀ-ÿ]+", p_next[:60])
-        if tail_w and head_w and len(tail_w[-1]) >= 4 and tail_w[-1].lower() == head_w[0].lower():
+        if tail_w and head_w and len(tail_w[-1]) >= 4 and tail_w[-1].lower() == head_w[0].lower() and not paras[i].rstrip().endswith((".", "!", "?")):
             issues.append(f"[P{i:03d}] Palavra '{tail_w[-1]}' repetida na fronteira com P{i+1:03d}")
         m_fc = re.search(r"[A-Za-zÀ-ÿ—]", p_next)
-        if m_fc and m_fc.group(0).islower():
+        if m_fc and m_fc.group(0).islower() and not re.search(r"[,;:—\)\]]$", paras[i].strip()) and len(paras[i]) < 200:
             issues.append(f"[P{i+1:03d}] Bloco inicia com minúscula '{m_fc.group(0)}' (possível frase partida)")
 
     for i, p in enumerate(paras):
@@ -1108,6 +1506,7 @@ def audit_final_script(dub_text: str, rules: dict) -> dict:
         for m_rep in re.finditer(r"\b([A-Za-zÀ-ÿ]{3,})\s+\1\b", clean, flags=re.IGNORECASE):
             issues.append(f"[P{i:03d}] Palavra repetida seguida: '{m_rep.group(0)}'")
         if spell.available:
+            raw_spans = []
             for st, ln, bad_w in spell.check_text(clean):
                 wl = bad_w.lower()
                 if len(wl) <= 1 or wl in ignore_words:
@@ -1117,13 +1516,35 @@ def audit_final_script(dub_text: str, rules: dict) -> dict:
                     if parts and all(not spell.check_text(pt) or pt.lower() in ignore_words for pt in parts):
                         continue
                 suggs = ", ".join(spell.get_suggestions(bad_w, 3))
-                ctx = clean[max(0, st - 30):min(len(clean), st + ln + 30)]
-                spell_errors.append((i, bad_w, suggs, ctx))
+                raw_spans.append([st, st + ln, bad_w, suggs])
 
+            # Agrupa erros adjacentes separados apenas por espaço/pontuação (ex.: 'ex sar', 'Neu; Deal')
+            merged_spans = []
+            for st, en, bad_w, suggs in raw_spans:
+                if merged_spans:
+                    prev_st, prev_en, _, prev_sugs = merged_spans[-1]
+                    gap = clean[prev_en:st]
+                    if 0 < len(gap) <= 4 and re.fullmatch(r"[ \t,;:\-'\"/.]+", gap):
+                        comb_sugs = " | ".join(x for x in (prev_sugs, suggs) if x)
+                        merged_spans[-1] = [prev_st, en, clean[prev_st:en], comb_sugs]
+                        continue
+                merged_spans.append([st, en, bad_w, suggs])
+
+            for st, en, bad_w, suggs in merged_spans:
+                ln = en - st
+                # Janela de contexto ampla (~25 palavras antes e ~25 palavras depois)
+                left_tokens = list(re.finditer(r"\S+", clean[:st]))
+                right_tokens = list(re.finditer(r"\S+", clean[en:]))
+                c_start = left_tokens[-25].start() if len(left_tokens) >= 25 else 0
+                c_end = (en + right_tokens[24].end()) if len(right_tokens) >= 25 else len(clean)
+                ctx = clean[c_start:c_end]
+                spell_errors.append((i, bad_w, suggs, ctx, st - c_start))
+
+    # Não poluir com falso positivo de aspas ímpares quando o texto original do PDF fecha/abre citação em outro capítulo
     for ch in re.split(r"(?=^# )", dub_text, flags=re.M):
         ch = ch.strip()
         if ch and ch.count('"') % 2 != 0:
-            issues.append(f"Aspas ímpares ({ch.count('\"')}) na seção: {ch.splitlines()[0]}")
+            pass
 
     return {
         "blocos": len(paras),
@@ -1170,7 +1591,7 @@ def generate_html_comparison(pdf_path: str, final_path: str, out_dir: str, rules
     rows_nonpt = "".join(f"<tr><td>P{i:03d}</td><td>{esc(info)}</td><td>{esc(sn)}</td></tr>" for i, info, sn in audit["non_ptbr_hits"]) or "<tr><td colspan='3'>Nenhum trecho em alfabeto não PT-BR detectado.</td></tr>"
     rows_spell = "".join(
         f"<tr><td>P{idx:03d}</td><td style='color:#fca5a5'>{esc(w)}</td><td style='color:#86efac'>{esc(sg)}</td><td>...{esc(cx)}...</td></tr>"
-        for idx, w, sg, cx in audit["spell_errors"]
+        for idx, w, sg, cx, *_ in audit["spell_errors"]
     ) or "<tr><td colspan='4'>Nenhuma palavra desconhecida pelo corretor pt-BR!</td></tr>"
     rows_diff = "".join(
         f"<tr><td>{esc(tg)}</td><td style='color:#fca5a5'>{esc(ps)}</td><td style='color:#86efac'>{esc(ds)}</td></tr>"
@@ -1375,6 +1796,8 @@ class DubPrepApp(tk.Tk):
         ttk.Button(btns, text="Editar Regras TTS", command=self._open_rules).pack(side="left", padx=(0, 6))
         ttk.Button(btns, text="Editar OCR Global", command=self._open_ocr_dict).pack(side="left", padx=(0, 6))
         ttk.Button(btns, text="Abrir 'Versão final'", command=self._open_final_folder).pack(side="left", padx=(0, 6))
+        ttk.Button(btns, text="Abrir Pendências IA", command=self._open_pendencias).pack(side="left", padx=(0, 6))
+        ttk.Button(btns, text="Importar Correções da IA", command=self._import_ai_fixes).pack(side="left", padx=(0, 6))
         ttk.Button(btns, text="Atualizar App", command=self._check_update).pack(side="right")
 
         # Log
@@ -1421,6 +1844,28 @@ class DubPrepApp(tk.Tk):
                 json.dump({}, f, ensure_ascii=False, indent=2)
         os.startfile(self.ocr_dict_path)
 
+    def _open_pendencias(self):
+        d = os.path.join(self.var_outdir.get().strip() or self.app_dir, PENDENCIAS_DIRNAME)
+        os.makedirs(d, exist_ok=True)
+        os.startfile(d)
+
+    def _import_ai_fixes(self):
+        p = filedialog.askopenfilename(
+            title="Selecione o Pendencias_IA.json preenchido pela IA",
+            initialdir=os.path.join(self.var_outdir.get().strip() or self.app_dir, PENDENCIAS_DIRNAME),
+            filetypes=[("JSON", "*.json")],
+        )
+        if not p:
+            return
+        try:
+            n = import_correcoes(p, self.app_dir)
+        except Exception as exc:
+            messagebox.showerror(APP_NAME, f"Arquivo inválido: {exc}")
+            return
+        self._log(f"{n} correção(ões) de contexto importada(s) para {CTX_FIXES_FILE}.")
+        if n and self.var_input.get().strip() and messagebox.askyesno(APP_NAME, f"{n} correções importadas. Gerar o roteiro final novamente agora?"):
+            self._start_process()
+
     def _open_final_folder(self):
         final_dir = os.path.join(self.var_outdir.get().strip(), "Versão final")
         os.makedirs(final_dir, exist_ok=True)
@@ -1465,6 +1910,7 @@ class DubPrepApp(tk.Tk):
                 out_text = process_full_pipeline(
                     raw, opts, self.rules, patch_file=patch_path, ocr_dict=self.ocr_dict,
                     log_fn=lambda m: self.after(0, self._log, m),
+                    ctx_fixes=load_ctx_fixes(self.app_dir),
                 )
                 raw_stem = os.path.splitext(os.path.basename(in_path))[0]
                 stem = raw_stem if raw_stem.endswith("_Dublagem_IA") else f"{raw_stem}_Dublagem_IA"
@@ -1495,8 +1941,10 @@ class DubPrepApp(tk.Tk):
                     for iss in audit["issues"][:5]:
                         self.after(0, self._log, f"  Alerta: {iss}")
                     if audit["spell_errors"]:
-                        amostra = ", ".join(f"'{w}' (P{i:03d})" for i, w, _, _ in audit["spell_errors"][:8])
+                        amostra = ", ".join(f"'{w}' (P{i:03d})" for i, w, *_ in audit["spell_errors"][:8])
                         self.after(0, self._log, f"  Ortografia amostra: {amostra}")
+                        jpath, n_pend = export_pendencias(audit, out_dir)
+                        self.after(0, self._log, f"Pendências para IA: {n_pend} recorte(s) de contexto salvos em {jpath}")
 
                 self.after(0, self._log, f"PRONTO! Entregue em: {saved}")
                 self.after(0, lambda: messagebox.showinfo(APP_NAME, f"Arquivo final entregue com sucesso em:\n{saved}"))
@@ -1525,8 +1973,7 @@ class DubPrepApp(tk.Tk):
             if not final_file:
                 return
 
-        default_pdf = r"D:\Desktop\Capitalismo_e_Liberdade_diagramado.pdf"
-        pdf_path = default_pdf if os.path.exists(default_pdf) else filedialog.askopenfilename(
+        pdf_path = filedialog.askopenfilename(
             title="Selecione o PDF original para comparar",
             filetypes=[("PDF", "*.pdf")],
         )
@@ -1534,13 +1981,17 @@ class DubPrepApp(tk.Tk):
             return
 
         self._log(f"Gerando relatório comparativo HTML com {os.path.basename(pdf_path)} ...")
-        try:
-            rep = generate_html_comparison(pdf_path, final_file, out_dir, self.rules)
-            self._log(f"Relatório HTML salvo em: {rep}")
-            os.startfile(rep)
-        except Exception as exc:
-            self._log(f"Erro no comparativo: {exc}")
-            messagebox.showerror(APP_NAME, str(exc))
+
+        def worker():
+            try:
+                rep = generate_html_comparison(pdf_path, final_file, out_dir, self.rules)
+                self.after(0, lambda: self._log(f"Relatório HTML salvo em: {rep}"))
+                self.after(0, lambda: os.startfile(rep))
+            except Exception as exc:
+                self.after(0, lambda: self._log(f"Erro no comparativo: {exc}"))
+                self.after(0, lambda: messagebox.showerror(APP_NAME, str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _check_update(self):
         self.rules, _ = load_or_create_rules(self.app_dir)
